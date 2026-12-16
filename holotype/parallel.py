@@ -41,7 +41,8 @@ def process_candidate_worker(
     Returns a result dict the coordinator drains in order:
 
       ``status``: one of "new" / "updated" / "skipped-live" /
-        "skipped-empty" / "skipped-unchanged" / "error"
+        "skipped-empty" / "skipped-unchanged" / "skipped-oversize" /
+        "error"
       ``session_id``: candidate's session id (echoed for ordering)
       ``transcript_changed``: bool — True only when the on-disk
         transcript bytes actually changed vs prior deposit

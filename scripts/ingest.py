@@ -416,6 +416,58 @@ def git_head_short(archive: Path) -> str | None:
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
 
 
+# GitHub rejects any push that contains a file over 100 MB, and one such
+# file blocks every later push until it is removed from the unpushed
+# history. A transcript whose stored form would exceed this limit is not
+# written: the prior deposit stands and the tick reports it as OVERSIZE.
+# The margin below 100 MB covers git-crypt's header and leaves room for
+# the limit being counted in a different unit.
+MAX_STORED_TRANSCRIPT_BYTES = 95 * 1024 * 1024
+_OVERSIZE_MARKER_REL = Path(".holotype") / "cache" / "oversize"
+
+
+def _oversize_marker(archive: Path, candidate: DepositCandidate) -> Path:
+    key = hashlib.sha256(candidate.archive_subpath.encode("utf-8")).hexdigest()[:32]
+    return archive / _OVERSIZE_MARKER_REL / f"{key}.json"
+
+
+def known_oversize(
+    archive: Path, candidate: DepositCandidate, src_size: int, src_mtime_ns: int
+) -> bool:
+    """True if this exact source state was already found to be oversize.
+
+    Lets a tick skip the read and the compression for a source that has not
+    changed since it was last rejected. The marker lives under the ignored
+    cache directory; losing it costs one recompression, not correctness.
+    """
+    try:
+        m = json.loads(_oversize_marker(archive, candidate).read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        m.get("source_size") == src_size
+        and m.get("source_mtime_ns") == src_mtime_ns
+        and m.get("limit_bytes") == MAX_STORED_TRANSCRIPT_BYTES
+    )
+
+
+def record_oversize(
+    archive: Path, candidate: DepositCandidate,
+    src_size: int | None, src_mtime_ns: int | None, stored_bytes: int,
+) -> None:
+    marker = _oversize_marker(archive, candidate)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_suffix(".partial")
+    tmp.write_text(json.dumps({
+        "archive_subpath": candidate.archive_subpath,
+        "source_size": src_size,
+        "source_mtime_ns": src_mtime_ns,
+        "stored_bytes": stored_bytes,
+        "limit_bytes": MAX_STORED_TRANSCRIPT_BYTES,
+    }))
+    os.replace(tmp, marker)
+
+
 def deposit_one(
     archive: Path,
     source_cls: type[Source],
@@ -430,6 +482,10 @@ def deposit_one(
     With ``settle_seconds > 0``, a content update to an existing deposit is
     returned as ``skipped-settling`` while the source is still changing (see
     ``should_defer_update``). New deposits and pure migrations never wait.
+
+    A transcript whose stored form would exceed
+    ``MAX_STORED_TRANSCRIPT_BYTES`` is returned as ``skipped-oversize`` and
+    nothing is written, so a prior deposit (if any) stands unchanged.
 
     ``transcript_changed`` is True only when the on-disk transcript bytes
     differ from the prior deposit (i.e. a real "new" or content-update).
@@ -453,6 +509,12 @@ def deposit_one(
     # any, stands; the session is picked up once the file is local again.
     if is_dataless(jsonl_path):
         return ("skipped-offline", session_id, False)
+    try:
+        _pre = jsonl_path.stat()
+        if known_oversize(archive, candidate, _pre.st_size, _pre.st_mtime_ns):
+            return ("skipped-oversize", session_id, False)
+    except OSError:
+        pass
     try:
         data = read_with_stable_check(jsonl_path)
     except OSError as e:
@@ -521,8 +583,6 @@ def deposit_one(
         and prior_version != MANIFEST_VERSION
     )
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
     if is_pure_migration and dest_transcript.exists():
         if compression == "zstd":
             # Hash the file as it sits instead of copying the prior
@@ -540,6 +600,20 @@ def deposit_one(
             payload = data
             sha_compressed = None
 
+        if len(payload) > MAX_STORED_TRANSCRIPT_BYTES:
+            record_oversize(archive, candidate, src_size, src_mtime_ns, len(payload))
+            sys.stderr.write(
+                f"holotype: NOT deposited, stored transcript would be "
+                f"{len(payload) / 1048576:.1f} MiB (limit "
+                f"{MAX_STORED_TRANSCRIPT_BYTES / 1048576:.0f} MiB, set below "
+                f"GitHub's 100 MB file limit): {candidate.archive_subpath}. "
+                + ("The prior deposit stands; later changes to this session "
+                   "are not archived.\n" if prior_manifest is not None else
+                   "This session is not archived.\n")
+            )
+            return ("skipped-oversize", session_id, False)
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_transcript.with_suffix(dest_transcript.suffix + ".partial")
         tmp_path.write_bytes(payload)
         os.replace(tmp_path, dest_transcript)
@@ -1055,7 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
         counts: dict[str, int] = {"new": 0, "updated": 0, "skipped-live": 0,
                                   "skipped-unchanged": 0, "skipped-empty": 0,
                                   "skipped-offline": 0, "skipped-settling": 0,
-                                  "error": 0}
+                                  "skipped-oversize": 0, "error": 0}
         committed: list[str] = []
 
         # Per-tick pre-filter: stat each candidate against its stored
@@ -1426,7 +1500,8 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         any_changes = counts["new"] + counts["updated"] > 0
-        if not args.quiet or any_changes or integrity_failures or counts["error"]:
+        if (not args.quiet or any_changes or integrity_failures or counts["error"]
+                or counts["skipped-oversize"]):
             print(
                 f"holotype ingest: new={counts['new']} updated={counts['updated']}"
                 f" skipped-live={counts['skipped-live']}"
@@ -1437,6 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
                 + (f" stale-hash={len(stale_compressed)}" if stale_compressed else "")
                 + (f" offline={counts['skipped-offline']}" if counts["skipped-offline"] else "")
                 + (f" settling={counts['skipped-settling']}" if counts["skipped-settling"] else "")
+                + (f" OVERSIZE={counts['skipped-oversize']}" if counts["skipped-oversize"] else "")
                 + (f" ERROR={counts['error']}" if counts["error"] else "")
             )
             if committed and not args.quiet:

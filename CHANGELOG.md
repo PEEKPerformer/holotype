@@ -2,6 +2,22 @@
 
 All notable changes to `holotype`. Format adapted from [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-12-16
+
+### A transcript too large for GitHub is no longer written
+
+On a real archive, one session's compressed transcript grew to 120 MB. GitHub rejects any push that contains a file over 100 MB, so every push failed for 8 days and 1,015 deposits stayed on one machine. The failure appeared only in `holotype.err.log`.
+
+- `ingest.py` does not write a transcript whose stored form would exceed 95 MiB (`MAX_STORED_TRANSCRIPT_BYTES`). The prior deposit, if any, stands. A session that is new and already over the limit is not deposited.
+- The tick summary reports `OVERSIZE=N` and is printed under `--quiet`. The first rejection of each source state also writes one line to stderr that names the session.
+- A marker under `.holotype/cache/oversize/` records the rejected source size and mtime, so later ticks skip the read and the compression until the source changes.
+- This is a stopgap. Changes to an oversize session are not archived until large transcripts can be stored in parts.
+- An archive that already holds an oversize transcript in unpushed commits must have those commits rewritten before a push can succeed. The guard does not do this.
+
+### Tests
+
+`tests/test_oversize_guard.py` covers a new oversize session, growth past the limit over an existing deposit, the no-reread path, and a source that shrinks back under the limit.
+
 ## [2.5.1] - 2026-10-13
 
 ### One undecodable line no longer blocks a session's deposit
